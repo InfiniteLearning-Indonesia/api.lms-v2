@@ -324,7 +324,11 @@ export class ClassesService {
     };
   }
 
-  async findBatchRecapClasses(batchId: string, caller: any) {
+  async findBatchRecapClasses(
+    batchId: string,
+    caller: any,
+    programView = false,
+  ) {
     const batch = await this.batchRepository.findOne({ where: { id: batchId } });
     if (!batch) throw new NotFoundException('Batch tidak ditemukan.');
 
@@ -341,11 +345,33 @@ export class ClassesService {
     if (!isAdmin && !isFacilitator) {
       const teaches =
         !!caller?.id && classes.some((c) => c.mentorId === caller.id);
-      if (!teaches) {
+      let specialization = caller?.specialization;
+      if (programView) {
+        const mentor = caller?.id
+          ? await this.userRepository.findOne({
+              where: { id: caller.id },
+              select: {
+                roles: true,
+                assignedBatchIds: true,
+                specialization: true,
+              },
+            })
+          : null;
+        if (
+          !Array.isArray(mentor?.roles) ||
+          !mentor.roles.includes(UserRole.MENTOR) ||
+          (!teaches &&
+            (!Array.isArray(mentor.assignedBatchIds) ||
+              !mentor.assignedBatchIds.includes(batchId)))
+        ) {
+          throw new ForbiddenException('Kamu tidak mengajar di batch ini.');
+        }
+        specialization = mentor.specialization;
+      } else if (!teaches) {
         throw new ForbiddenException('Kamu tidak mengajar di batch ini.');
       }
 
-      const scope = resolveMentorProgramScope(caller.specialization);
+      const scope = resolveMentorProgramScope(specialization);
       if (scope.mode === 'own') {
         classes = classes.filter((c) => c.mentorId === caller.id);
       } else if (scope.mode === 'programs') {
@@ -366,7 +392,8 @@ export class ClassesService {
 
     const studentsByClass = new Map<
       string,
-      Pick<User, 'id' | 'name' | 'email' | 'avatarUrl' | 'status'>[]
+      (Pick<User, 'id' | 'name'> &
+        Partial<Pick<User, 'email' | 'avatarUrl' | 'status'>>)[]
     >();
 
     for (const enrollment of enrollments) {
@@ -387,13 +414,17 @@ export class ClassesService {
       }
 
       const students = studentsByClass.get(enrollment.classId) ?? [];
-      students.push({
-        id: student.id,
-        name: student.name,
-        email: student.email,
-        avatarUrl: student.avatarUrl,
-        status: student.status,
-      });
+      students.push(
+        programView
+          ? { id: student.id, name: student.name }
+          : {
+              id: student.id,
+              name: student.name,
+              email: student.email,
+              avatarUrl: student.avatarUrl,
+              status: student.status,
+            },
+      );
       studentsByClass.set(enrollment.classId, students);
     }
 

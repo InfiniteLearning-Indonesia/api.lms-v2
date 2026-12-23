@@ -9,6 +9,7 @@ import {
   UseGuards,
   Req,
   Param,
+  Query,
   BadRequestException,
 } from '@nestjs/common';
 import { ClassesService } from './classes.service';
@@ -68,8 +69,13 @@ export class ClassesController {
   async getBatchRecapClasses(
     @Param('batchId') batchId: string,
     @Req() req: any,
+    @Query('view') view?: string,
   ) {
-    return this.classesService.findBatchRecapClasses(batchId, req.user);
+    return this.classesService.findBatchRecapClasses(
+      batchId,
+      req.user,
+      view === 'program',
+    );
   }
 
   @Post('batches')

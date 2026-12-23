@@ -82,6 +82,7 @@ describe('mentor program scope in batch recap', () => {
         ClassesService,
         { provide: getRepositoryToken(Batch), useValue: batchRepository },
         { provide: getRepositoryToken(Class), useValue: classRepository },
+        { provide: getRepositoryToken(User), useValue: { findOne: jest.fn().mockResolvedValue(null) } },
         {
           provide: getRepositoryToken(Enrollment),
           useValue: enrollmentRepository,
