@@ -13,6 +13,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { ClassesService } from './classes.service';
+import { AttendanceService } from '../attendance/attendance.service';
 import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -21,7 +22,10 @@ import { BulkUpsertCompetencyScoresDto } from './dto/bulk-upsert-competency-scor
 @Controller('classes')
 @UseGuards(SessionAuthGuard, RolesGuard)
 export class ClassesController {
-  constructor(private readonly classesService: ClassesService) {}
+  constructor(
+    private readonly classesService: ClassesService,
+    private readonly attendanceService: AttendanceService,
+  ) {}
 
   @Get('my-classes')
   async getMyClasses(@Req() req: any) {
@@ -70,12 +74,28 @@ export class ClassesController {
     @Param('batchId') batchId: string,
     @Req() req: any,
     @Query('view') view?: string,
+    @Query('programId') programId?: string,
   ) {
-    return this.classesService.findBatchRecapClasses(
-      batchId,
-      req.user,
-      view === 'program',
-    );
+    if (view === 'program') {
+      const data = await this.classesService.findProgramGradebook(
+        batchId,
+        req.user,
+        programId,
+      );
+      const attendance =
+        await this.attendanceService.getBatchPhaseAttendanceScores(batchId);
+      const scores = attendance.scores ?? {};
+      return {
+        ...data,
+        attendanceScores: Object.fromEntries(
+          data.students
+            .filter((s) => scores[s.id] !== undefined)
+            .map((s) => [s.id, scores[s.id]]),
+        ),
+        phaseDates: attendance.phaseDates,
+      };
+    }
+    return this.classesService.findBatchRecapClasses(batchId, req.user, false);
   }
 
   @Post('batches')
@@ -460,7 +480,11 @@ export class ClassesController {
 
   @Post('competencies/scores/bulk')
   @Roles('admin', 'mentor', 'facilitator')
-  async bulkUpsertCompetencyScores(@Body() dto: BulkUpsertCompetencyScoresDto) {
+  async bulkUpsertCompetencyScores(
+    @Req() req: any,
+    @Body() dto: BulkUpsertCompetencyScoresDto,
+  ) {
+    await this.classesService.assertGradeWriteAccess(req.user, dto, dto.scores);
     return this.classesService.bulkUpsertCompetencyScores(dto);
   }
 
@@ -469,8 +493,16 @@ export class ClassesController {
   @Post('competencies/scores')
   async upsertCompetencyScore(
     @Req() req: any,
-    @Body() body: { studentId: string; competencyId: string; score: number },
+    @Body()
+    body: {
+      batchId?: string;
+      programId?: string;
+      studentId: string;
+      competencyId: string;
+      score: number;
+    },
   ) {
+    await this.classesService.assertGradeWriteAccess(req.user, body, [body]);
     return this.classesService.upsertCompetencyScore(
       body.studentId,
       body.competencyId,
@@ -485,6 +517,7 @@ export class ClassesController {
     @Param('programId') programId: string,
     @Body()
     body: {
+      batchId?: string;
       scores: Array<{
         email?: string;
         name?: string;
@@ -497,6 +530,7 @@ export class ClassesController {
       req.user.id,
       programId,
       body.scores,
+      body.batchId,
     );
   }
 
@@ -507,6 +541,7 @@ export class ClassesController {
     @Param('programId') programId: string,
     @Body()
     body: {
+      batchId?: string;
       newColumns?: Array<{ name: string; category?: string }>;
       scores: Array<{
         email?: string;

@@ -328,11 +328,16 @@ export class ClassesService {
     batchId: string,
     caller: any,
     programView = false,
+    selectedProgramId?: string,
   ) {
-    const batch = await this.batchRepository.findOne({ where: { id: batchId } });
+    const batch = await this.batchRepository.findOne({
+      where: { id: batchId },
+    });
     if (!batch) throw new NotFoundException('Batch tidak ditemukan.');
 
-    const roles = (caller?.roles ?? []).map((r: any) => String(r).toLowerCase());
+    const roles = (caller?.roles ?? []).map((r: any) =>
+      String(r).toLowerCase(),
+    );
     const isAdmin = roles.includes('admin');
     const isFacilitator = roles.includes('facilitator');
 
@@ -346,12 +351,14 @@ export class ClassesService {
       const teaches =
         !!caller?.id && classes.some((c) => c.mentorId === caller.id);
       let specialization = caller?.specialization;
+      let storedProgramId: string | null | undefined;
       if (programView) {
         const mentor = caller?.id
           ? await this.userRepository.findOne({
               where: { id: caller.id },
               select: {
                 roles: true,
+                programId: true,
                 assignedBatchIds: true,
                 specialization: true,
               },
@@ -367,13 +374,22 @@ export class ClassesService {
           throw new ForbiddenException('Kamu tidak mengajar di batch ini.');
         }
         specialization = mentor.specialization;
+        storedProgramId = mentor.programId;
       } else if (!teaches) {
         throw new ForbiddenException('Kamu tidak mengajar di batch ini.');
       }
 
       const scope = resolveMentorProgramScope(specialization);
       if (scope.mode === 'own') {
-        classes = classes.filter((c) => c.mentorId === caller.id);
+        const ownPrograms = new Set(
+          classes
+            .filter((c) => c.mentorId === caller.id)
+            .map((c) => c.programId),
+        );
+        if (storedProgramId) ownPrograms.add(storedProgramId);
+        classes = classes.filter((c) =>
+          programView ? ownPrograms.has(c.programId) : c.mentorId === caller.id,
+        );
       } else if (scope.mode === 'programs') {
         classes = classes.filter((c) =>
           scope.patterns.some((pattern) =>
@@ -383,6 +399,11 @@ export class ClassesService {
       }
     }
 
+    if (selectedProgramId) {
+      classes = classes.filter((c) => c.programId === selectedProgramId);
+      if (!classes.length)
+        throw new ForbiddenException('Program/batch tidak diizinkan.');
+    }
     if (classes.length === 0) return [];
 
     const enrollments = await this.enrollmentRepository.find({
@@ -400,10 +421,9 @@ export class ClassesService {
       const student = enrollment.student;
       if (!student) continue;
 
-      const studentRoles = [
-        ...(student.roles ?? []),
-        student.role,
-      ].map((role) => String(role).toLowerCase());
+      const studentRoles = [...(student.roles ?? []), student.role].map(
+        (role) => String(role).toLowerCase(),
+      );
       if (
         !studentRoles.includes('student') ||
         studentRoles.some((role) =>
@@ -445,6 +465,209 @@ export class ClassesService {
         a.name.localeCompare(b.name),
       ),
     }));
+  }
+
+  // Read membership is broader than the legacy recap membership used for writes.
+  async findProgramGradebook(batchId: string, caller: any, programId?: string) {
+    if (!programId || programId === 'all')
+      throw new BadRequestException('Pilih program dan batch.');
+    const classes = await this.findBatchRecapClasses(
+      batchId,
+      caller,
+      true,
+      programId,
+    );
+    const students = [
+      ...new Map(
+        classes.flatMap((c) => c.enrolledStudents).map((s) => [s.id, s]),
+      ).values(),
+    ];
+    const studentIds = students.map((s) => s.id);
+    const competencies = await this.competencyRepository.find({
+      where: [{ programId }, { isGlobal: true }],
+      relations: { programCompetency: true },
+    });
+    const rubrics = await this.getRubrikAssessmentsByProgram(programId);
+    const programCompetencies = await this.getProgramCompetencies(programId);
+    const competencyIds = competencies.map((c) => c.id);
+    const rubricIds = rubrics.map((r) => r.id);
+    const competencyScores =
+      studentIds.length && competencyIds.length
+        ? await this.competencyScoreRepository.find({
+            where: {
+              studentId: In(studentIds),
+              competencyId: In(competencyIds),
+            },
+            select: { studentId: true, competencyId: true, score: true },
+          })
+        : [];
+    const externalScores =
+      studentIds.length && rubricIds.length
+        ? await this.rubrikAssessmentScoreRepository.find({
+            where: {
+              studentId: In(studentIds),
+              rubrikAssessmentId: In(rubricIds),
+            },
+            select: { studentId: true, rubrikAssessmentId: true, score: true },
+          })
+        : [];
+    // Preserve shared Professional/global assignment sources, always in the chosen batch.
+    const batchClasses = await this.classRepository.find({
+      where: { batchId },
+      relations: { program: true },
+    });
+    const relatedIds = new Set(
+      batchClasses
+        .filter(
+          (c) =>
+            c.programId === programId ||
+            c.program?.name?.toLowerCase().includes('professional'),
+        )
+        .map((c) => c.id),
+    );
+    const globalNames = new Set(
+      competencies.filter((c) => c.isGlobal).flatMap((c) => [c.id, c.name]),
+    );
+    const columnNames = new Set(competencies.flatMap((c) => [c.id, c.name]));
+    const assignments = batchClasses.length
+      ? await this.assignmentRepository.find({
+          where: { classId: In(batchClasses.map((c) => c.id)) },
+          select: { id: true, classId: true, competency: true, weight: true },
+        })
+      : [];
+    const scopedAssignments = assignments.filter(
+      (a) =>
+        columnNames.has(a.competency) &&
+        (relatedIds.has(a.classId) || globalNames.has(a.competency)),
+    );
+    const submissions =
+      studentIds.length && scopedAssignments.length
+        ? await this.submissionRepository.find({
+            where: {
+              studentId: In(studentIds),
+              assignmentId: In(scopedAssignments.map((a) => a.id)),
+            },
+            select: { assignmentId: true, studentId: true, score: true },
+          })
+        : [];
+    let legacyStudentIds: string[] = [];
+    try {
+      const storedCaller = await this.userRepository.findOne({
+        where: { id: caller.id },
+      });
+      const legacyClasses = await this.findBatchRecapClasses(
+        batchId,
+        storedCaller,
+      );
+      legacyStudentIds = [
+        ...new Set(
+          legacyClasses
+            .filter((c) => c.programId === programId)
+            .flatMap((c) => c.enrolledStudents.map((s) => s.id)),
+        ),
+      ];
+    } catch (error) {
+      if (!(error instanceof ForbiddenException)) throw error;
+    }
+    const projectColumn = (c: Competency | RubrikAssessment) => ({
+      id: c.id,
+      name: c.name,
+      category: 'category' in c ? c.category : undefined,
+      phase: 'phase' in c ? c.phase : undefined,
+      programId: c.programId,
+      isGlobal: c.isGlobal,
+      programCompetencyId: c.programCompetencyId,
+      programCompetency: c.programCompetency
+        ? { id: c.programCompetency.id, name: c.programCompetency.name }
+        : null,
+    });
+    return {
+      programId,
+      batchId,
+      students,
+      legacyStudentIds,
+      isReadOnly: classes[0]?.batch.status === BatchStatus.COMPLETED,
+      competencies: competencies.map(projectColumn),
+      rubrikAssessments: rubrics.map((r) => ({
+        ...projectColumn(r),
+        competencies: r.competencies,
+        subAssessments: r.subAssessments,
+      })),
+      programCompetencies: programCompetencies.map((c) => ({
+        id: c.id,
+        name: c.name,
+        category: c.category,
+        programId: c.programId,
+        isGlobal: c.isGlobal,
+      })),
+      competencyScores,
+      externalScores,
+      assignments: scopedAssignments.map((a) => ({
+        id: a.id,
+        competency: a.competency,
+        weight: a.weight,
+        submissions: submissions
+          .filter((s) => s.assignmentId === a.id)
+          .map((s) => ({ studentId: s.studentId, score: s.score })),
+      })),
+    };
+  }
+
+  async getGradeWriteScope(caller: any, batchId?: string, programId?: string) {
+    if (!caller?.id || !batchId || !programId || programId === 'all')
+      throw new ForbiddenException('Pilih program dan batch yang diizinkan.');
+    const stored = await this.userRepository.findOne({
+      where: { id: caller.id },
+    });
+    if (
+      !stored ||
+      !stored.roles?.some((r) =>
+        [UserRole.ADMIN, UserRole.MENTOR, UserRole.FACILITATOR].includes(r),
+      )
+    )
+      throw new ForbiddenException('Akses ditolak.');
+    const classes = (await this.findBatchRecapClasses(batchId, stored)).filter(
+      (c) => c.programId === programId,
+    );
+    if (!classes.length || classes[0].batch.status === BatchStatus.COMPLETED)
+      throw new ForbiddenException('Penilaian tidak diizinkan.');
+    return new Set(classes.flatMap((c) => c.enrolledStudents.map((s) => s.id)));
+  }
+
+  async assertGradeWriteAccess(
+    caller: any,
+    context: { batchId?: string; programId?: string },
+    scores: { studentId: string; competencyId: string; score: number }[],
+  ) {
+    const students = new Set(
+      [
+        ...(await this.getGradeWriteScope(
+          caller,
+          context.batchId,
+          context.programId,
+        )),
+      ].map((id) => id.toLowerCase()),
+    );
+    const columns = await this.competencyRepository.find({
+      where: [{ programId: context.programId }, { isGlobal: true }],
+    });
+    const ids = new Set(columns.map((c) => c.id.toLowerCase()));
+    if (
+      scores.some(
+        (s) =>
+          typeof s?.studentId !== 'string' ||
+          typeof s?.competencyId !== 'string' ||
+          !students.has(s.studentId.toLowerCase()) ||
+          !ids.has(s.competencyId.toLowerCase()),
+      )
+    )
+      throw new ForbiddenException('Siswa/kolom di luar cakupan penilaian.');
+    if (
+      scores.some(
+        (s) => !Number.isFinite(s.score) || s.score < 0 || s.score > 100,
+      )
+    )
+      throw new BadRequestException('Nilai harus 0-100.');
   }
 
   async findMentorClasses(mentorId: string) {
@@ -2330,6 +2553,40 @@ export class ClassesService {
     });
   }
 
+  private async gradeImportStudents(
+    mentorId: string,
+    programId: string,
+    batchId?: string,
+  ) {
+    const ids = await this.getGradeWriteScope(
+      { id: mentorId },
+      batchId,
+      programId,
+    );
+    const students = ids.size
+      ? await this.userRepository.find({
+          where: { id: In([...ids]) },
+          select: { id: true, email: true, name: true },
+        })
+      : [];
+    const uniqueIndex = (key: 'email' | 'name') => {
+      const index = new Map<string, User>();
+      const duplicates = new Set<string>();
+      for (const student of students) {
+        const value = student[key]?.trim().toLowerCase();
+        if (!value) continue;
+        if (index.has(value)) duplicates.add(value);
+        index.set(value, student);
+      }
+      for (const value of duplicates) index.delete(value);
+      return index;
+    };
+    return {
+      studentsByEmail: uniqueIndex('email'),
+      studentsByName: uniqueIndex('name'),
+    };
+  }
+
   async importAssessmentScores(
     mentorId: string,
     programId: string,
@@ -2339,6 +2596,7 @@ export class ClassesService {
       rubrikAssessmentId: string;
       score: number;
     }>,
+    batchId?: string,
   ) {
     const mentor = await this.userRepository.findOne({
       where: { id: mentorId },
@@ -2346,27 +2604,41 @@ export class ClassesService {
     if (!mentor || !mentor.roles.includes(UserRole.MENTOR))
       throw new ForbiddenException('Akses ditolak.');
 
-    const allUsers = await this.userRepository.find();
-    const students = allUsers.filter(
-      (u) => u.roles && u.roles.includes(UserRole.STUDENT),
+    const { studentsByEmail, studentsByName } = await this.gradeImportStudents(
+      mentorId,
+      programId,
+      batchId,
     );
-
-    const studentsByEmail = new Map(
-      students.map((s) => [s.email.toLowerCase(), s]),
-    );
-    const studentsByName = new Map(
-      students.map((s) => [s.name.toLowerCase(), s]),
-    );
+    const rubrics = await this.rubrikAssessmentRepository.find({
+      where: [{ programId }, { isGlobal: true }],
+    });
+    const allowedIds = new Set(rubrics.map((r) => r.id));
+    if (
+      scores.some(
+        (s) => s.rubrikAssessmentId && !allowedIds.has(s.rubrikAssessmentId),
+      )
+    )
+      throw new ForbiddenException('Kolom di luar cakupan penilaian.');
 
     let importedCount = 0;
 
     for (const item of scores) {
-      if (!item.rubrikAssessmentId || isNaN(item.score)) continue;
+      if (
+        !item.rubrikAssessmentId ||
+        !Number.isFinite(item.score) ||
+        item.score < 0 ||
+        item.score > 100
+      )
+        continue;
 
       let student: User | undefined = undefined;
       if (item.email && studentsByEmail.has(item.email.toLowerCase())) {
         student = studentsByEmail.get(item.email.toLowerCase());
-      } else if (item.name && studentsByName.has(item.name.toLowerCase())) {
+      } else if (
+        !item.email &&
+        item.name &&
+        studentsByName.has(item.name.toLowerCase())
+      ) {
         student = studentsByName.get(item.name.toLowerCase());
       }
 
@@ -4016,6 +4288,7 @@ Return a JSON object with 'score' (0-100) and 'feedback'.`;
     mentorId: string,
     programId: string,
     payload: {
+      batchId?: string;
       newColumns?: Array<{ name: string; category?: string }>;
       scores: Array<{
         email?: string;
@@ -4030,10 +4303,31 @@ Return a JSON object with 'score' (0-100) and 'feedback'.`;
     const mentor = await this.userRepository.findOne({
       where: { id: mentorId },
     });
-    if (!mentor) throw new ForbiddenException('Akses ditolak.');
+    if (!mentor?.roles?.includes(UserRole.MENTOR))
+      throw new ForbiddenException('Akses ditolak.');
+    const { studentsByEmail, studentsByName } = await this.gradeImportStudents(
+      mentorId,
+      programId,
+      payload.batchId,
+    );
 
     const nameToCompMap = new Map<string, Competency>();
-    const existingComps = await this.competencyRepository.find();
+    const existingComps = await this.competencyRepository.find({
+      where: [{ programId }, { isGlobal: true }],
+    });
+    const existingRAs = await this.rubrikAssessmentRepository.find({
+      where: [{ programId }, { isGlobal: true }],
+    });
+    const compIds = new Set(existingComps.map((c) => c.id));
+    const raIds = new Set(existingRAs.map((r) => r.id));
+    if (
+      payload.scores.some(
+        (s) =>
+          s.targetId &&
+          !(s.targetType === 'rubrik' ? raIds : compIds).has(s.targetId),
+      )
+    )
+      throw new ForbiddenException('Kolom di luar cakupan penilaian.');
     for (const c of existingComps) {
       nameToCompMap.set(c.name.toLowerCase(), c);
     }
@@ -4056,18 +4350,6 @@ Return a JSON object with 'score' (0-100) and 'feedback'.`;
       }
     }
 
-    const allUsers = await this.userRepository.find();
-    const students = allUsers.filter(
-      (u) => u.roles && u.roles.includes(UserRole.STUDENT),
-    );
-    const studentsByEmail = new Map(
-      students.map((s) => [s.email.toLowerCase(), s]),
-    );
-    const studentsByName = new Map(
-      students.map((s) => [s.name.toLowerCase(), s]),
-    );
-
-    const existingRAs = await this.rubrikAssessmentRepository.find();
     const nameToRaMap = new Map(
       existingRAs.map((r) => [r.name.toLowerCase(), r]),
     );
@@ -4075,12 +4357,17 @@ Return a JSON object with 'score' (0-100) and 'feedback'.`;
     let importedCount = 0;
 
     for (const item of payload.scores) {
-      if (isNaN(item.score)) continue;
+      if (!Number.isFinite(item.score) || item.score < 0 || item.score > 100)
+        continue;
 
       let student: User | undefined = undefined;
       if (item.email && studentsByEmail.has(item.email.toLowerCase())) {
         student = studentsByEmail.get(item.email.toLowerCase());
-      } else if (item.name && studentsByName.has(item.name.toLowerCase())) {
+      } else if (
+        !item.email &&
+        item.name &&
+        studentsByName.has(item.name.toLowerCase())
+      ) {
         student = studentsByName.get(item.name.toLowerCase());
       }
       if (!student) continue;

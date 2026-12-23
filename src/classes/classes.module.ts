@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { AttendanceModule } from '../attendance/attendance.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ClassesService } from './classes.service';
 import { ClassesController } from './classes.controller';
@@ -41,6 +42,7 @@ import { AiEvaluatorService } from './services/ai-evaluator.service';
       User,
     ]),
     UsersModule,
+    AttendanceModule,
   ],
   controllers: [ClassesController],
   providers: [ClassesService, AiEvaluatorService],

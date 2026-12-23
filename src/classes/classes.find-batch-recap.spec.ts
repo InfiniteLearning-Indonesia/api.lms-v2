@@ -246,7 +246,12 @@ describe('ClassesService.findBatchRecapClasses', () => {
     expect(userRepository.findOne).toHaveBeenCalledTimes(1);
     expect(userRepository.findOne).toHaveBeenCalledWith({
       where: { id: 'assigned-mentor' },
-      select: { roles: true, assignedBatchIds: true, specialization: true },
+      select: {
+        roles: true,
+        programId: true,
+        assignedBatchIds: true,
+        specialization: true,
+      },
     });
     expect(enrollmentRepository.find).toHaveBeenCalledWith({
       where: { classId: In(webClasses.map((cls) => cls.id)) },
