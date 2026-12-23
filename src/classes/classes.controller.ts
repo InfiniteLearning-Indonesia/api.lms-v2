@@ -10,6 +10,7 @@ import {
   UseGuards,
   Req,
   Param,
+  ParseUUIDPipe,
   BadRequestException,
 } from '@nestjs/common';
 import { ClassesService } from './classes.service';
@@ -17,11 +18,93 @@ import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { BulkUpsertCompetencyScoresDto } from './dto/bulk-upsert-competency-scores.dto';
+import {
+  CertificateDraftDto,
+  CertificateImportDto,
+  CertificateNimDto,
+  CertificateSyncDto,
+} from './dto/certificate-number.dto';
+import { CertificateIssuanceService } from './certificate-issuance.service';
 
 @Controller('classes')
 @UseGuards(SessionAuthGuard, RolesGuard)
 export class ClassesController {
-  constructor(private readonly classesService: ClassesService) {}
+  constructor(
+    private readonly classesService: ClassesService,
+    private readonly certificateIssuance: CertificateIssuanceService,
+  ) {}
+
+  @Get('batches/:batchId/programs/:programId/certificate-issuance')
+  @Roles('admin')
+  certificateRoster(
+    @Param('batchId', ParseUUIDPipe) batchId: string,
+    @Param('programId', ParseUUIDPipe) programId: string,
+    @Req() req: any,
+  ) {
+    return this.certificateIssuance.roster({ batchId, programId }, req.user.id);
+  }
+
+  @Put('batches/:batchId/programs/:programId/certificate-issuance/students/:studentId/draft')
+  @Roles('admin')
+  saveCertificateDraft(
+    @Param('batchId', ParseUUIDPipe) batchId: string,
+    @Param('programId', ParseUUIDPipe) programId: string,
+    @Param('studentId', ParseUUIDPipe) studentId: string,
+    @Body() dto: CertificateDraftDto,
+    @Req() req: any,
+  ) {
+    return this.certificateIssuance.draft(
+      { batchId, programId },
+      req.user.id,
+      studentId,
+      dto,
+    );
+  }
+
+  @Put(
+    'batches/:batchId/programs/:programId/certificate-issuance/students/:studentId/nim',
+  )
+  @Roles('admin')
+  saveCertificateNim(
+    @Param('batchId', ParseUUIDPipe) batchId: string,
+    @Param('programId', ParseUUIDPipe) programId: string,
+    @Param('studentId', ParseUUIDPipe) studentId: string,
+    @Body() dto: CertificateNimDto,
+    @Req() req: any,
+  ) {
+    return this.certificateIssuance.saveNim(
+      { batchId, programId },
+      req.user.id,
+      studentId,
+      dto,
+    );
+  }
+
+  @Post('batches/:batchId/programs/:programId/certificate-issuance/import')
+  @Roles('admin')
+  importCertificateCsv(
+    @Param('batchId', ParseUUIDPipe) batchId: string,
+    @Param('programId', ParseUUIDPipe) programId: string,
+    @Body() dto: CertificateImportDto,
+    @Req() req: any,
+  ) {
+    return this.certificateIssuance.importCsv(
+      { batchId, programId },
+      req.user.id,
+      dto,
+    );
+  }
+
+  @Post('batches/:batchId/programs/:programId/certificate-issuance/sync')
+  @Roles('admin')
+  syncCertificateNumbers(
+    @Param('batchId', ParseUUIDPipe) batchId: string,
+    @Param('programId', ParseUUIDPipe) programId: string,
+    @Body() dto: CertificateSyncDto,
+    @Req() req: any,
+  ) {
+    return this.certificateIssuance.sync({ batchId, programId }, req.user.id, dto);
+  }
 
   @Get('my-classes')
   async getMyClasses(@Req() req: any) {

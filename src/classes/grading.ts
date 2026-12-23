@@ -47,6 +47,7 @@ export interface GradingResult {
   finalScore: number;
   predicate: 'With Distinction' | 'Very Good' | 'Good' | 'Satisfactory';
   missingMassiveCount: number;
+  certificateMassiveReady: boolean;
 }
 
 export const MISSING_SCORE_FLOOR = 75;
@@ -153,6 +154,69 @@ export function computeGrading(input: GradingInput): GradingResult {
     );
   const totalMicroScore = average(microItems);
   const totalMassiveScore = average(massiveItems);
+  // hasScore means any component contributed; it does not rule out a floor,
+  // a partial subassessment graph, or an unphased assignment fallback.
+  const nonMassiveCompetencies = new Set(
+    assessments
+      .filter((ra) => ra.phase !== 'Massive')
+      .flatMap((ra) =>
+        (ra.competencies ?? []).map((item) => item.competencyId),
+      ),
+  );
+  const validScore = (value: unknown) =>
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 100;
+  const validWeights = (items: { weight: number | string }[]) =>
+    items.every(
+      (item) => Number.isFinite(Number(item.weight)) && Number(item.weight) > 0,
+    ) &&
+    Math.abs(items.reduce((sum, item) => sum + Number(item.weight), 0) - 1) <
+      1e-8;
+  const strictlyMassive = (
+    ra: GradingAssessment,
+    path = new Set<string>(),
+  ): boolean => {
+    if (ra.phase !== 'Massive' || path.has(ra.id)) return false;
+    const result = calculate(ra);
+    if (!result.hasScore || !validScore(result.score) || result.score < 65)
+      return false;
+    if (input.externalScores.has(ra.id))
+      return validScore(input.externalScores.get(ra.id));
+    const components = ra.competencies ?? [];
+    const anyComponent = components.some((item) => {
+      const value =
+        direct.get(item.competencyId) ??
+        input.assignmentScores.get(
+          (item.name ?? item.competency?.name ?? '').toLowerCase(),
+        );
+      return value !== undefined && value !== null;
+    });
+    if (anyComponent) {
+      return (
+        validWeights(components) &&
+        components.every(
+          (item) =>
+            !nonMassiveCompetencies.has(item.competencyId) &&
+            validScore(direct.get(item.competencyId)),
+        )
+      );
+    }
+    const children = ra.subAssessments ?? [];
+    const next = new Set(path).add(ra.id);
+    return (
+      children.length > 0 &&
+      validWeights(children) &&
+      children.every((item) => {
+        const child = byId.get(item.assessmentId);
+        return !!child && strictlyMassive(child, next);
+      })
+    );
+  };
+  const certificateMassiveReady =
+    massiveItems.length > 0 &&
+    massiveItems.every((item) => strictlyMassive(byId.get(item.id)!));
   const finalScore = average([...microItems, ...massiveItems]);
   const predicate =
     finalScore >= 90
@@ -175,5 +239,6 @@ export function computeGrading(input: GradingInput): GradingResult {
     finalScore,
     predicate,
     missingMassiveCount: massiveItems.filter((item) => !item.hasScore).length,
+    certificateMassiveReady,
   };
 }

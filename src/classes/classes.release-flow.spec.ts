@@ -25,6 +25,9 @@ import { ProgramCompetency } from './entities/program-competency.entity';
 import { CompetencyScore } from './entities/competency-score.entity';
 import { AiEvaluatorService } from './services/ai-evaluator.service';
 import { AuditLog } from '../audit/entities/audit-log.entity';
+import { CertificateIssuance } from './entities/certificate-issuance.entity';
+import * as certificateMetadata from './certificate-metadata';
+import * as publication from './certificate-publication';
 
 function mockRepository() {
   return {
@@ -33,6 +36,7 @@ function mockRepository() {
     exists: jest.fn<Promise<boolean>, [unknown?]>().mockResolvedValue(false),
     save: jest.fn<Promise<unknown>, [unknown]>().mockResolvedValue({}),
     insert: jest.fn<Promise<unknown>, [unknown]>().mockResolvedValue({}),
+    update: jest.fn().mockResolvedValue({ affected: 1 }),
     createQueryBuilder: jest.fn(),
   };
 }
@@ -123,6 +127,7 @@ describe('ClassesService release flow and grade locks', () => {
   };
 
   beforeEach(async () => {
+    jest.restoreAllMocks();
     classes = [makeClass(), makeClass('class-2')];
     enrollments = [makeEnrollment()];
     caller = {
@@ -148,6 +153,7 @@ describe('ClassesService release flow and grade locks', () => {
       CompetencyScore,
       ProgramHead,
       AuditLog,
+      CertificateIssuance,
     ];
     repositories = new Map(
       entities.map((entity) => [entity, mockRepository()]),
@@ -167,7 +173,10 @@ describe('ClassesService release flow and grade locks', () => {
           provide: getRepositoryToken(entity),
           useValue:
             entity === Class
-              ? { ...repo(entity), manager: { dataSource: { transaction } } }
+              ? {
+                  ...repo(entity),
+                  manager: { ...manager, dataSource: { transaction } },
+                }
               : repo(entity),
         })),
         { provide: AiEvaluatorService, useValue: {} },
@@ -720,5 +729,191 @@ describe('ClassesService release flow and grade locks', () => {
         logbookCompletionStatus: student.logbookCompletionStatus,
       });
     }
+  });
+  it('publishes only with reviewed metadata using the release manager and batch logbook period', async () => {
+    markTranscriptReleased();
+    const issuer = {
+      place: 'Fixture City',
+      issuedOn: '2026-08-31',
+      signatoryName: 'Fixture Signer',
+      signatoryTitle: 'Director',
+    };
+    jest.spyOn(certificateMetadata, 'officialMetadata').mockReturnValue({
+      program: {
+        name: 'Fixture Program',
+        batchName: 'Fixture Batch',
+        startDate: '2026-07-01',
+        endDate: '2026-08-31',
+      },
+      issuance: { kelulusan: issuer, magang: issuer },
+      skills: [
+        {
+          id: 'massive',
+          name: 'Fixture Project',
+          category: 'Hard Skill',
+          description: 'Fixture description',
+        },
+      ],
+    });
+    repo(User).find.mockResolvedValue([
+      {
+        id: 'student-1',
+        name: 'Fixture Student',
+        nim: '0001',
+        institution: 'Fixture Campus',
+        studyProgram: 'Fixture Study',
+      },
+    ]);
+    const rows: CertificateIssuance[] = (['kelulusan', 'magang'] as const).map(
+      (kind) => ({
+        batchId: batch.id,
+        programId: program.id,
+        studentId: 'student-1',
+        kind,
+        officialNumber: `0001/${kind}`,
+        draftNumber: `0001/${kind}`,
+        draftVersion: 1,
+        publication: null,
+      }),
+    );
+    repo(CertificateIssuance).find.mockResolvedValue(rows);
+    repo(CertificateIssuance).update.mockImplementation(
+      (
+        where: Partial<CertificateIssuance>,
+        patch: Partial<CertificateIssuance>,
+      ) => {
+        for (const row of rows) {
+          if (
+            !where.studentId ||
+            (row.studentId === where.studentId && row.kind === where.kind)
+          )
+            Object.assign(row, patch);
+        }
+        return Promise.resolve({ affected: 1 });
+      },
+    );
+    const publish = jest.spyOn(publication, 'publishCertificates');
+    const result = await service.releaseCertificate(caller.id, program.id);
+    expect(publish.mock.calls[0][0]).toEqual(
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher.
+      expect.objectContaining({ getRepository: expect.any(Function) }),
+    );
+    expect(result).toMatchObject({
+      publicationSummary: [
+        {
+          batchId: batch.id,
+          documents: {
+            kelulusan: { ready: 1, blocked: 0 },
+            magang: { ready: 1, blocked: 0 },
+          },
+        },
+      ],
+    });
+    expect(repo(CertificateIssuance).update).toHaveBeenCalledWith(
+      expect.objectContaining({ studentId: 'student-1', kind: 'kelulusan' }),
+      {
+        publication: {
+          releasedAt: result.releasedAt!.toISOString(),
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher.
+          payload: expect.objectContaining({
+            officialNumber: '0001/kelulusan',
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher.
+            grading: expect.objectContaining({ totalMassiveScore: 90 }),
+          }),
+        },
+      },
+    );
+    expect(transaction).toHaveBeenCalledTimes(1);
+    enrollments[0].competencyScores[1].score = 70;
+    const [grades] = await service.findMyGrades('student-1');
+    expect(grades.documents).toMatchObject({
+      kelulusan: {
+        locked: false,
+        officialNumber: '0001/kelulusan',
+        grading: { totalMassiveScore: 90 },
+      },
+      magang: { locked: false, officialNumber: '0001/magang' },
+    });
+    expect(grades.documents.magang).not.toHaveProperty('grading');
+    await service.releaseCertificate(caller.id, program.id);
+    const [withdrawn] = await service.findMyGrades('student-1');
+    expect(withdrawn.documents).toEqual({
+      kelulusan: { locked: true, lockReason: 'CERTIFICATE_NOT_RELEASED' },
+      magang: { locked: true, lockReason: 'CERTIFICATE_NOT_RELEASED' },
+    });
+    expect(rows.every((row) => row.publication === null)).toBe(true);
+    expect(rows.every((row) => row.officialNumber)).toBe(true);
+    await service.releaseCertificate(caller.id, program.id);
+    const [reissued] = await service.findMyGrades('student-1');
+    expect(reissued.documents.kelulusan).toMatchObject({
+      locked: false,
+      grading: { totalMassiveScore: 70 },
+    });
+    expect(repo(User).save).not.toHaveBeenCalled();
+  });
+
+  it.each(['transcript', 'certificate'] as const)(
+    'clears snapshots through the same transaction on %s withdrawal',
+    async (kind) => {
+      markCertificateReleased();
+      const withdraw = jest.spyOn(publication, 'withdrawCertificates');
+      if (kind === 'transcript')
+        await service.releaseTranscript(caller.id, program.id);
+      else await service.releaseCertificate(caller.id, program.id);
+      expect(withdraw).toHaveBeenCalledWith(
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher.
+        expect.objectContaining({ getRepository: expect.any(Function) }),
+        classes,
+      );
+      expect(repo(CertificateIssuance).update).toHaveBeenCalledWith(
+        expect.objectContaining({ batchId: batch.id, programId: program.id }),
+        { publication: null },
+      );
+      expect(transaction).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('propagates publication failures before release flags and audit can be saved', async () => {
+    markTranscriptReleased();
+    jest
+      .spyOn(publication, 'publishCertificates')
+      .mockRejectedValue(new Error('snapshot failed'));
+    await expect(
+      service.releaseCertificate(caller.id, program.id),
+    ).rejects.toThrow('snapshot failed');
+    expect(repo(Class).save).not.toHaveBeenCalled();
+    expect(repo(AuditLog).insert).not.toHaveBeenCalled();
+    expect(classes.every((cls) => !cls.isCertificateReleased)).toBe(true);
+  });
+
+  it('keeps legacy releases locked per kind without changing Micro or student status', async () => {
+    markCertificateReleased();
+    repo(CertificateIssuance).find.mockResolvedValue([
+      {
+        batchId: batch.id,
+        programId: program.id,
+        studentId: 'student-1',
+        kind: 'magang',
+        officialNumber: '0002/M',
+        publication: null,
+      },
+    ]);
+    const [result] = await service.findMyGrades('student-1');
+    expect(result).toMatchObject({
+      locked: false,
+      totalMicroScore: 80,
+      documents: {
+        kelulusan: { locked: true, lockReason: 'NUMBER_NOT_SYNCED' },
+        magang: { locked: true, lockReason: 'OFFICIAL_METADATA_UNAVAILABLE' },
+      },
+    });
+    expect(repo(CertificateIssuance).find).toHaveBeenCalledWith({
+      where: {
+        studentId: 'student-1',
+        batchId: batch.id,
+        programId: program.id,
+      },
+    });
+    expect(repo(User).save).not.toHaveBeenCalled();
   });
 });
