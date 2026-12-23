@@ -41,6 +41,12 @@ import { resolveMentorProgramScope } from './mentor-program-scope';
 import { ProgramHead } from './entities/program-head.entity';
 import { AuditLog } from '../audit/entities/audit-log.entity';
 import { computeGrading, GradingAssessment } from './grading';
+import { CertificateIssuance } from './entities/certificate-issuance.entity';
+import {
+  certificateDocuments,
+  publishCertificates,
+  withdrawCertificates,
+} from './certificate-publication';
 import {
   BulkUpsertCompetencyScoresDto,
   CompetencyScoreItemDto,
@@ -193,6 +199,22 @@ export class ClassesService {
         const locked = lockReason !== null;
         const certificateLocked = certificateLockReason !== null;
         const showCertificateGrades = !locked && !certificateLocked;
+        const records = certificateLocked
+          ? []
+          : await this.classRepository.manager
+              .getRepository(CertificateIssuance)
+              .find({
+                where: {
+                  studentId,
+                  batchId: cls.batchId,
+                  programId: cls.programId,
+                },
+              });
+        const documents = certificateDocuments(
+          certificateLockReason,
+          cls,
+          records,
+        );
 
         return {
           student: {
@@ -206,6 +228,7 @@ export class ClassesService {
           program: {
             id: program.id,
             name: program.name,
+            batchId: cls.batchId,
             batchName: batch?.name || 'Batch Active',
           },
           mentor: cls.mentor
@@ -228,6 +251,7 @@ export class ClassesService {
           lockReason,
           certificateLocked,
           certificateLockReason,
+          documents,
           isTranscriptReleased,
           isCertificateReleased,
           logbookCompletionStatus,
@@ -304,6 +328,14 @@ export class ClassesService {
         );
       }
 
+      const now = new Date();
+      let publicationSummary:
+        Awaited<ReturnType<typeof publishCertificates>> | undefined;
+      // Clear snapshots on either withdrawal, and before a new certificate
+      // release so legacy/mixed scopes cannot retain a stale publication.
+      if (!nextState || kind === 'certificate') {
+        await withdrawCertificates(manager, classes);
+      }
       let incompleteStudents: {
         id: string;
         name: string;
@@ -314,6 +346,21 @@ export class ClassesService {
           .getRepository(Program)
           .findOne({ where: { id: programId } });
         if (!program) throw new NotFoundException('Program tidak ditemukan.');
+        // Release class locks stay on the classes table. Load batch dates
+        // separately, avoiding FOR UPDATE on a nullable joined relation.
+        const batchById = new Map(
+          activeBatches.map((batch) => [batch.id, batch]),
+        );
+        const missingBatchIds = [
+          ...new Set(classes.map((cls) => cls.batchId)),
+        ].filter((id) => !batchById.has(id));
+        if (missingBatchIds.length) {
+          for (const batch of await manager.getRepository(Batch).find({
+            where: { id: In(missingBatchIds) },
+          }))
+            batchById.set(batch.id, batch);
+        }
+        for (const cls of classes) cls.batch = batchById.get(cls.batchId)!;
         const recap = await this.buildProgramRecap(
           program,
           classes,
@@ -339,9 +386,14 @@ export class ClassesService {
           }
         }
         incompleteStudents = [...incompleteById.values()];
+        publicationSummary = await publishCertificates(
+          manager,
+          classes,
+          recap.students,
+          now,
+        );
       }
 
-      const now = new Date();
       const releasedAt = nextState ? now : null;
       const releasedBy = nextState ? callerId : null;
       for (const cls of classes) {
@@ -383,7 +435,12 @@ export class ClassesService {
         ),
         releasedAt,
         releasedBy,
-        ...(kind === 'certificate' ? { incompleteStudents } : {}),
+        ...(kind === 'certificate'
+          ? {
+              incompleteStudents,
+              ...(publicationSummary ? { publicationSummary } : {}),
+            }
+          : {}),
       };
     });
   }

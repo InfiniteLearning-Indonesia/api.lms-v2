@@ -3,6 +3,8 @@ import { AttendanceModule } from '../attendance/attendance.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ClassesService } from './classes.service';
 import { ClassesController } from './classes.controller';
+import { CertificateIssuanceService } from './certificate-issuance.service';
+import { CertificateIssuance } from './entities/certificate-issuance.entity';
 import { Program } from './entities/program.entity';
 import { Batch } from './entities/batch.entity';
 import { Class } from './entities/class.entity';
@@ -31,6 +33,7 @@ import { AiEvaluatorService } from './services/ai-evaluator.service';
       Class,
       ProgramHead,
       Enrollment,
+      CertificateIssuance,
       Material,
       Assignment,
       Competency,
@@ -47,7 +50,7 @@ import { AiEvaluatorService } from './services/ai-evaluator.service';
     AttendanceModule,
   ],
   controllers: [ClassesController],
-  providers: [ClassesService, AiEvaluatorService],
+  providers: [ClassesService, AiEvaluatorService, CertificateIssuanceService],
   exports: [ClassesService, AiEvaluatorService],
 })
 export class ClassesModule {}

@@ -5,6 +5,7 @@ import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
 import { AttendanceService } from '../attendance/attendance.service';
 import { ForbiddenException } from '@nestjs/common';
 import { RolesGuard } from '../auth/guards/roles.guard';
+import { CertificateIssuanceService } from './certificate-issuance.service';
 
 describe('ClassesController', () => {
   let controller: ClassesController;
@@ -16,6 +17,7 @@ describe('ClassesController', () => {
     bulkUpsertCompetencyScores: jest.fn(),
   };
   const attendanceService = { getBatchPhaseAttendanceScores: jest.fn() };
+  const issuance = { roster: jest.fn(), draft: jest.fn(), sync: jest.fn() };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -23,6 +25,7 @@ describe('ClassesController', () => {
       providers: [
         { provide: ClassesService, useValue: classesService },
         { provide: AttendanceService, useValue: attendanceService },
+        { provide: CertificateIssuanceService, useValue: issuance },
       ],
     })
       .overrideGuard(SessionAuthGuard)
@@ -58,6 +61,7 @@ describe('ClassesController', () => {
       programView,
     );
   });
+
   it('returns attendance only for the authorized display roster after scope validation', async () => {
     classesService.findProgramGradebook.mockResolvedValue({
       students: [{ id: 'web' }],
@@ -124,4 +128,20 @@ describe('ClassesController', () => {
       expect(classesService.bulkUpsertCompetencyScores).not.toHaveBeenCalled();
     },
   );
+
+  it('dispatches all three certificate admin operations in the selected scope', () => {
+    const scope = { batchId: 'batch', programId: 'program' };
+    const req = { user: { id: 'admin' } };
+    const draft = { kind: 'magang' as const, number: '0007/TEST', expectedVersion: 0 };
+    const sync = { revision: 'a'.repeat(64), confirmReplacement: false };
+    controller.certificateRoster('batch', 'program', req);
+    controller.saveCertificateDraft('batch', 'program', 'student', draft, req);
+    controller.syncCertificateNumbers('batch', 'program', sync, req);
+    expect(issuance.roster).toHaveBeenCalledWith(scope, 'admin');
+    expect(issuance.draft).toHaveBeenCalledWith(scope, 'admin', 'student', draft);
+    expect(issuance.sync).toHaveBeenCalledWith(scope, 'admin', sync);
+    for (const handler of [controller.certificateRoster, controller.saveCertificateDraft, controller.syncCertificateNumbers]) {
+      expect(Reflect.getMetadata('roles', handler)).toEqual(['admin']);
+    }
+  });
 });
