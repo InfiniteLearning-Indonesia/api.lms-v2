@@ -550,11 +550,13 @@ export class ClassesService {
             select: { assignmentId: true, studentId: true, score: true },
           })
         : [];
+    const storedCaller = caller?.id
+      ? await this.userRepository.findOne({
+          where: { id: caller.id },
+        })
+      : null;
     let legacyStudentIds: string[] = [];
     try {
-      const storedCaller = await this.userRepository.findOne({
-        where: { id: caller.id },
-      });
       const legacyClasses = await this.findBatchRecapClasses(
         batchId,
         storedCaller,
@@ -569,6 +571,13 @@ export class ClassesService {
     } catch (error) {
       if (!(error instanceof ForbiddenException)) throw error;
     }
+    const isReadOnly = classes[0]?.batch.status === BatchStatus.COMPLETED;
+    const canDirectWrite =
+      !isReadOnly &&
+      !!storedCaller?.roles?.some((r) =>
+        [UserRole.ADMIN, UserRole.MENTOR, UserRole.FACILITATOR].includes(r),
+      );
+    const editableStudentIds = canDirectWrite ? students.map((s) => s.id) : [];
     const projectColumn = (c: Competency | RubrikAssessment) => ({
       id: c.id,
       name: c.name,
@@ -586,7 +595,8 @@ export class ClassesService {
       batchId,
       students,
       legacyStudentIds,
-      isReadOnly: classes[0]?.batch.status === BatchStatus.COMPLETED,
+      editableStudentIds,
+      isReadOnly,
       competencies: competencies.map(projectColumn),
       rubrikAssessments: rubrics.map((r) => ({
         ...projectColumn(r),
@@ -613,7 +623,12 @@ export class ClassesService {
     };
   }
 
-  async getGradeWriteScope(caller: any, batchId?: string, programId?: string) {
+  async getGradeWriteScope(
+    caller: any,
+    batchId?: string,
+    programId?: string,
+    allowProgramAssignment = false,
+  ) {
     if (!caller?.id || !batchId || !programId || programId === 'all')
       throw new ForbiddenException('Pilih program dan batch yang diizinkan.');
     const stored = await this.userRepository.findOne({
@@ -626,9 +641,14 @@ export class ClassesService {
       )
     )
       throw new ForbiddenException('Akses ditolak.');
-    const classes = (await this.findBatchRecapClasses(batchId, stored)).filter(
-      (c) => c.programId === programId,
-    );
+    const classes = (
+      await this.findBatchRecapClasses(
+        batchId,
+        stored,
+        allowProgramAssignment,
+        allowProgramAssignment ? programId : undefined,
+      )
+    ).filter((c) => c.programId === programId);
     if (!classes.length || classes[0].batch.status === BatchStatus.COMPLETED)
       throw new ForbiddenException('Penilaian tidak diizinkan.');
     return new Set(classes.flatMap((c) => c.enrolledStudents.map((s) => s.id)));
@@ -645,6 +665,7 @@ export class ClassesService {
           caller,
           context.batchId,
           context.programId,
+          true,
         )),
       ].map((id) => id.toLowerCase()),
     );

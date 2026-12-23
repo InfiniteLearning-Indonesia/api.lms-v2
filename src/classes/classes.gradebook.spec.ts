@@ -206,11 +206,28 @@ describe('Assessment gradebook scope and write eligibility', () => {
       expect(repository.save).not.toHaveBeenCalled();
   });
 
-  it('allows assigned mentors without a personal class to read but never to write', async () => {
+  it('allows assigned mentors without a personal class to direct-edit/paste in-scope rows but never CSV import or cross-program write', async () => {
     mentor.id = 'assigned';
     const data = await service.findProgramGradebook(batch.id, mentor, 'web');
     expect(data.students).toHaveLength(64);
     expect(data.legacyStudentIds).toEqual([]);
+    expect(data.editableStudentIds).toHaveLength(64);
+    await expect(
+      service.assertGradeWriteAccess(mentor, { batchId: batch.id, programId: 'web' }, [
+        { studentId: 'student-63', competencyId: 'comp', score: 88 },
+      ]),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.assertGradeWriteAccess(mentor, { batchId: batch.id, programId: 'web' }, [
+        { studentId: 'ai', competencyId: 'comp', score: 88 },
+      ]),
+    ).rejects.toThrow(ForbiddenException);
+    await expect(
+      service.assertGradeWriteAccess(mentor, { batchId: batch.id, programId: 'ai' }, [
+        { studentId: 'ai', competencyId: 'ai-comp', score: 88 },
+      ]),
+    ).rejects.toThrow(ForbiddenException);
+    // Legacy CSV import scope stays denied for non-personal mentor
     await expect(
       service.getGradeWriteScope(mentor, batch.id, 'web'),
     ).rejects.toThrow(ForbiddenException);
@@ -259,15 +276,16 @@ describe('Assessment gradebook scope and write eligibility', () => {
     expect(repos.competencyScoreRepository.find).not.toHaveBeenCalled();
   });
 
-  it('preserves eligible writes and rejects display-only students, foreign columns, and completed batches', async () => {
+  it('allows in-scope program direct writes and rejects foreign students, foreign columns, and completed batches', async () => {
     const context = { batchId: batch.id, programId: 'web' };
     await expect(
       service.assertGradeWriteAccess(mentor, context, [
         { studentId: 'student-0', competencyId: 'comp', score: 85 },
+        { studentId: 'student-63', competencyId: 'comp', score: 88 },
       ]),
     ).resolves.toBeUndefined();
     for (const cell of [
-      { studentId: 'student-63', competencyId: 'comp', score: 85 },
+      { studentId: 'ai', competencyId: 'comp', score: 85 },
       { studentId: 'student-0', competencyId: 'ai-comp', score: 85 },
     ]) {
       await expect(
@@ -278,7 +296,7 @@ describe('Assessment gradebook scope and write eligibility', () => {
       classes.map((c) => ({ ...c, batch: { ...batch, status: 'completed' } })),
     );
     await expect(
-      service.getGradeWriteScope(mentor, batch.id, 'web'),
+      service.getGradeWriteScope(mentor, batch.id, 'web', true),
     ).rejects.toThrow(ForbiddenException);
     await expect(service.getGradeWriteScope(mentor)).rejects.toThrow(
       ForbiddenException,
