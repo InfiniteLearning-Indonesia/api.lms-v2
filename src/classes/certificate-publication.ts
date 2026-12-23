@@ -79,11 +79,16 @@ const validScore = (value: unknown): value is number =>
   Number.isFinite(value) &&
   value >= 65 &&
   value <= 100;
+const optionalText = (value: unknown): value is string =>
+  typeof value === 'string';
 const validRecipient = (
   value: unknown,
 ): value is CertificatePayload['recipient'] =>
   record(value) &&
-  [value.name, value.nim, value.institution, value.studyProgram].every(filled);
+  filled(value.name) &&
+  filled(value.nim) &&
+  optionalText(value.institution) &&
+  optionalText(value.studyProgram);
 
 export function metadataReady(
   kind: DocumentKind,
@@ -163,12 +168,19 @@ export function buildCertificatePayload(
     !metadataReady(kind, metadata) ||
     !metadata ||
     !validNumber(officialNumber) ||
-    !validRecipient(student)
+    !student ||
+    !filled(student.name) ||
+    !filled(student.nim)
   )
     return null;
   const payload: CertificatePayload = {
     officialNumber,
-    recipient: student,
+    recipient: {
+      name: student.name.trim(),
+      nim: student.nim.trim(),
+      institution: student.institution?.trim() || '',
+      studyProgram: student.studyProgram?.trim() || '',
+    },
     program: metadata.program,
     issuance: metadata.issuance[kind],
   };

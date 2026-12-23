@@ -99,7 +99,9 @@ export class CertificateIssuanceService {
             },
           ]),
       ).entries(),
-    ].sort(([a], [b]) => a.localeCompare(b));
+    ].sort(([, a], [, b]) =>
+      a.name.localeCompare(b.name, 'id', { sensitivity: 'base' }),
+    );
     const repository = manager.getRepository(CertificateIssuance);
     const records = await repository.find({
       where: scope,
