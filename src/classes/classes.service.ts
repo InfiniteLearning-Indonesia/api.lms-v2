@@ -40,7 +40,11 @@ import { AiEvaluatorService } from './services/ai-evaluator.service.js';
 import { resolveMentorProgramScope } from './mentor-program-scope';
 import { ProgramHead } from './entities/program-head.entity';
 import { AuditLog } from '../audit/entities/audit-log.entity';
-import { computeGrading, GradingAssessment } from './grading';
+import {
+  computeGrading,
+  GradingAssessment,
+  MISSING_SCORE_FLOOR,
+} from './grading';
 import { CertificateIssuance } from './entities/certificate-issuance.entity';
 import {
   certificateDocuments,
@@ -216,6 +220,19 @@ export class ClassesService {
           records,
         );
 
+        const transcriptMicroItems = locked
+          ? []
+          : grades.microItems.map((item) => ({
+              ...item,
+              score:
+                typeof item.score === 'number' && Number.isFinite(item.score)
+                  ? Math.max(MISSING_SCORE_FLOOR, item.score)
+                  : MISSING_SCORE_FLOOR,
+            }));
+        const transcriptTotalMicroScore = locked
+          ? 0
+          : Math.max(MISSING_SCORE_FLOOR, grades.totalMicroScore);
+
         return {
           student: {
             id: student.id,
@@ -239,8 +256,8 @@ export class ClassesService {
                 email: cls.mentor.email,
               }
             : null,
-          microItems: locked ? [] : grades.microItems,
-          totalMicroScore: locked ? 0 : grades.totalMicroScore,
+          microItems: transcriptMicroItems,
+          totalMicroScore: transcriptTotalMicroScore,
           massiveItems: showCertificateGrades ? grades.massiveItems : [],
           totalMassiveScore: showCertificateGrades
             ? grades.totalMassiveScore

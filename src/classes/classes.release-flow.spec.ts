@@ -720,9 +720,12 @@ describe('ClassesService release flow and grade locks', () => {
         lockReason: null,
         certificateLocked: false,
         certificateLockReason: null,
-        microItems: student.microItems,
+        microItems: student.microItems.map((item) => ({
+          ...item,
+          score: Math.max(75, item.score),
+        })),
         massiveItems: student.massiveItems,
-        totalMicroScore: student.totalMicroScore,
+        totalMicroScore: Math.max(75, student.totalMicroScore),
         totalMassiveScore: student.totalMassiveScore,
         finalScore: student.finalScore,
         predicate: student.predicate,
@@ -915,5 +918,34 @@ describe('ClassesService release flow and grade locks', () => {
       },
     });
     expect(repo(User).save).not.toHaveBeenCalled();
+  });
+
+  it('floors sub-75 micro scores to 75 on student transcript only without changing recap data', async () => {
+    markTranscriptReleased();
+    const recapMicro = [
+      { id: 'r1', name: 'CCA', category: 'Soft Skill', phase: 'Micro', score: 65, hasScore: false },
+      { id: 'r2', name: 'Frontend', category: 'Hard Skill', phase: 'Micro', score: 70.4, hasScore: true },
+      { id: 'r3', name: 'UI Design', category: 'Hard Skill', phase: 'Micro', score: 88.5, hasScore: true },
+    ];
+    jest.spyOn(service as any, 'buildProgramRecap').mockResolvedValueOnce({
+      students: [
+        {
+          id: 'student-1',
+          microItems: recapMicro,
+          totalMicroScore: 74.6,
+          massiveItems: [],
+          totalMassiveScore: 75,
+          finalScore: 74.8,
+          predicate: 'Good',
+          logbookCompletionStatus: { allAccepted: true, month1Accepted: true },
+        },
+      ],
+    });
+
+    const [result] = await service.findMyGrades('student-1');
+    expect(result.microItems.map((i: any) => i.score)).toEqual([75, 75, 88.5]);
+    expect(result.totalMicroScore).toBe(75);
+    // Original recap array must stay untouched (65 stays 65 in assessment table)
+    expect(recapMicro.map((i) => i.score)).toEqual([65, 70.4, 88.5]);
   });
 });
