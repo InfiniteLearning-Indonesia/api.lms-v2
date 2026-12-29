@@ -40,6 +40,7 @@ type Grade = Pick<
 type ReleaseStudent = Grade & {
   id: string;
   classId: string;
+  documentExcluded?: boolean;
   logbookCompletionStatus: { allAccepted: boolean; month1Accepted: boolean };
 };
 const filled = (value: unknown): value is string =>
@@ -243,7 +244,10 @@ export async function publishCertificates(
     const classIds = new Set(group.map((cls) => cls.id));
     const roster = new Map(
       students
-        .filter((student) => classIds.has(student.classId))
+        .filter(
+          (student) =>
+            classIds.has(student.classId) && !student.documentExcluded,
+        )
         .map((student) => [student.id, student]),
     );
     const documents = {

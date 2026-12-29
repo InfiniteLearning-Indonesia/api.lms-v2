@@ -20,6 +20,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { BulkUpsertCompetencyScoresDto } from './dto/bulk-upsert-competency-scores.dto';
 import {
   CertificateDraftDto,
+  CertificateExclusionDto,
   CertificateImportDto,
   CertificateNimDto,
   CertificateSyncDto,
@@ -73,6 +74,25 @@ export class ClassesController {
     @Req() req: any,
   ) {
     return this.certificateIssuance.saveNim(
+      { batchId, programId },
+      req.user.id,
+      studentId,
+      dto,
+    );
+  }
+
+  @Put(
+    'batches/:batchId/programs/:programId/certificate-issuance/students/:studentId/exclusion',
+  )
+  @Roles('admin')
+  setCertificateExclusion(
+    @Param('batchId', ParseUUIDPipe) batchId: string,
+    @Param('programId', ParseUUIDPipe) programId: string,
+    @Param('studentId', ParseUUIDPipe) studentId: string,
+    @Body() dto: CertificateExclusionDto,
+    @Req() req: any,
+  ) {
+    return this.certificateIssuance.setExclusion(
       { batchId, programId },
       req.user.id,
       studentId,

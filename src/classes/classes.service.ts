@@ -187,18 +187,23 @@ export class ClassesService {
         const grades = recap.students[0];
         if (!grades) return null;
         const { logbookCompletionStatus } = grades;
+        const isExcluded = Boolean(enroll.documentExcluded);
         const isTranscriptReleased = !!cls.isTranscriptReleased;
         const isCertificateReleased = !!cls.isCertificateReleased;
-        const lockReason = !isTranscriptReleased
-          ? 'TRANSCRIPT_NOT_RELEASED'
-          : !logbookCompletionStatus.month1Accepted
-            ? 'LOGBOOK_MONTH1_INCOMPLETE'
-            : null;
-        const certificateLockReason = !isCertificateReleased
-          ? 'CERTIFICATE_NOT_RELEASED'
-          : !logbookCompletionStatus.allAccepted
-            ? 'LOGBOOK_INCOMPLETE'
-            : lockReason;
+        const lockReason = isExcluded
+          ? 'STUDENT_EXCLUDED'
+          : !isTranscriptReleased
+            ? 'TRANSCRIPT_NOT_RELEASED'
+            : !logbookCompletionStatus.month1Accepted
+              ? 'LOGBOOK_MONTH1_INCOMPLETE'
+              : null;
+        const certificateLockReason = isExcluded
+          ? 'STUDENT_EXCLUDED'
+          : !isCertificateReleased
+            ? 'CERTIFICATE_NOT_RELEASED'
+            : !logbookCompletionStatus.allAccepted
+              ? 'LOGBOOK_INCOMPLETE'
+              : lockReason;
         const locked = lockReason !== null;
         const certificateLocked = certificateLockReason !== null;
         const showCertificateGrades = !locked && !certificateLocked;
@@ -574,6 +579,7 @@ export class ClassesService {
       nim: string | null;
       roles: string[];
       classId: string;
+      documentExcluded?: boolean;
       competencyScores: { competencyId: string; score: number }[];
       externalScores: { rubrikAssessmentId: string; score: number }[];
       logbooks: { monthIndex: number; status: string }[];
@@ -589,6 +595,7 @@ export class ClassesService {
       .addSelect('student.nim', 'nim')
       .addSelect('CAST(student.roles AS jsonb)', 'roles')
       .addSelect('enrollment.classId', 'classId')
+      .addSelect('enrollment.documentExcluded', 'documentExcluded')
       .addSelect(
         (qb) =>
           qb
@@ -728,6 +735,7 @@ export class ClassesService {
         name: enrollment.name,
         nim: enrollment.nim ?? null,
         classId: cls.id,
+        documentExcluded: Boolean(enrollment.documentExcluded),
         className: `${program.name} - ${batch?.name ?? ''}`,
         mentorName: cls.mentor?.name ?? null,
         mentor: cls.mentor
