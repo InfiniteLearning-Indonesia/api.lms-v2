@@ -41,6 +41,11 @@ export class CertificateNimDto {
   nim: string | null;
 }
 
+export class CertificateExclusionDto {
+  @IsBoolean()
+  excluded: boolean;
+}
+
 export class CertificateImportRowDto {
   @IsUUID()
   studentId: string;
@@ -59,6 +64,10 @@ export class CertificateImportRowDto {
   @ValidateIf((_object, value) => value !== null)
   @IsString()
   magang?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  excluded?: boolean;
 }
 
 export class CertificateImportDto {

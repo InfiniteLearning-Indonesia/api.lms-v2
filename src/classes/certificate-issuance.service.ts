@@ -11,6 +11,7 @@ import { AuditLog } from '../audit/entities/audit-log.entity';
 import { User, UserRole } from '../users/entities/user.entity';
 import {
   CertificateDraftDto,
+  CertificateExclusionDto,
   CertificateImportDto,
   CertificateNimDto,
   CertificateSyncDto,
@@ -74,32 +75,33 @@ export class CertificateIssuanceService {
     });
     if (!classes.length)
       throw new NotFoundException('Certificate scope not found');
+    const classIds = classes.map((cls) => cls.id);
     const enrollments = await manager.getRepository(Enrollment).find({
-      where: { classId: In(classes.map((cls) => cls.id)) },
+      where: { classId: In(classIds) },
       relations: { student: true },
       select: {
         id: true,
         classId: true,
         studentId: true,
+        documentExcluded: true,
         student: { id: true, name: true, email: true, nim: true, roles: true },
       },
     });
-    const roster = [
-      ...new Map(
-        enrollments
-          .filter(
-            (row) => row.student && isCertificateMentee(row.student.roles),
-          )
-          .map((row) => [
-            row.studentId,
-            {
-              name: row.student.name,
-              email: row.student.email ?? '',
-              nim: row.student.nim ?? null,
-            },
-          ]),
-      ).entries(),
-    ].sort(([, a], [, b]) =>
+    const rosterMap = new Map<
+      string,
+      { name: string; email: string; nim: string | null; excluded: boolean }
+    >();
+    for (const row of enrollments) {
+      if (!row.student || !isCertificateMentee(row.student.roles)) continue;
+      const existing = rosterMap.get(row.studentId);
+      rosterMap.set(row.studentId, {
+        name: row.student.name,
+        email: row.student.email ?? '',
+        nim: row.student.nim ?? null,
+        excluded: Boolean(existing?.excluded || row.documentExcluded),
+      });
+    }
+    const roster = [...rosterMap.entries()].sort(([, a], [, b]) =>
       a.name.localeCompare(b.name, 'id', { sensitivity: 'base' }),
     );
     const repository = manager.getRepository(CertificateIssuance);
@@ -109,10 +111,16 @@ export class CertificateIssuanceService {
     });
     const byKey = new Map(records.map((row) => [key(row), row]));
     const rosterIds = new Set(roster.map(([id]) => id));
+    const excludedIds = new Set(
+      roster.filter(([, info]) => info.excluded).map(([id]) => id),
+    );
     const conflicts = new Map<string, RowConflict>();
     const officialOwners = new Map(
       records
-        .filter((row) => row.officialNumber !== null)
+        .filter(
+          (row) =>
+            row.officialNumber !== null && !excludedIds.has(row.studentId),
+        )
         .map((row) => [
           JSON.stringify([row.kind, row.officialNumber]),
           key(row),
@@ -127,6 +135,7 @@ export class CertificateIssuanceService {
       });
     for (const row of records) {
       if (row.draftNumber === null) continue;
+      if (excludedIds.has(row.studentId)) continue;
       if (!rosterIds.has(row.studentId)) {
         flag(row, 'ORPHAN_DRAFT');
         continue;
@@ -149,7 +158,7 @@ export class CertificateIssuanceService {
         JSON.stringify([
           scope.batchId,
           scope.programId,
-          roster.map(([id, info]) => [id, info.nim]),
+          roster.map(([id, info]) => [id, info.nim, info.excluded]),
           classes.map((cls) => [
             cls.id,
             cls.isCertificateReleased,
@@ -175,10 +184,22 @@ export class CertificateIssuanceService {
     const nimSummary = { filled: 0, blank: 0 };
     const rows = roster.map(([studentId, info]) => {
       const hasNim = Boolean(info.nim && info.nim.trim());
-      if (hasNim) nimSummary.filled++;
-      else nimSummary.blank++;
+      if (!info.excluded) {
+        if (hasNim) nimSummary.filled++;
+        else nimSummary.blank++;
+      }
       const document = (kind: DocumentKind) => {
         const row = byKey.get(key({ studentId, kind }));
+        if (info.excluded) {
+          return {
+            draftNumber: null,
+            officialNumber: null,
+            version: row?.draftVersion ?? 0,
+            status: 'excluded' as const,
+            issue: null,
+            readiness: 'EXCLUDED',
+          };
+        }
         const draftNumber = row?.draftNumber ?? null;
         const officialNumber = row?.officialNumber ?? null;
         const issue =
@@ -225,16 +246,20 @@ export class CertificateIssuanceService {
         name: info.name,
         email: info.email,
         nim: info.nim,
+        excluded: info.excluded,
         documents: {
           kelulusan: document('kelulusan'),
           magang: document('magang'),
         },
       };
     });
+    const eligibleCount = rows.length - excludedIds.size;
     return {
       actor,
+      classIds,
       repository,
       rosterIds,
+      excludedIds,
       byKey,
       records,
       conflicts,
@@ -243,14 +268,15 @@ export class CertificateIssuanceService {
         revision,
         releaseState,
         metadataConfigured,
+        excludedCount: excludedIds.size,
         rows,
         summary,
         nimSummary,
         complete:
-          rows.length > 0 &&
+          eligibleCount > 0 &&
           !conflicts.size &&
           nimSummary.blank === 0 &&
-          DOCUMENT_KINDS.every((kind) => summary[kind].synced === rows.length),
+          DOCUMENT_KINDS.every((kind) => summary[kind].synced === eligibleCount),
       },
     };
   }
@@ -339,6 +365,53 @@ export class CertificateIssuanceService {
     });
   }
 
+  setExclusion(
+    scope: Scope,
+    actorId: string,
+    studentId: string,
+    dto: CertificateExclusionDto,
+  ) {
+    return this.transaction(async (manager) => {
+      const state = await this.load(manager, scope, actorId);
+      if (!state.rosterIds.has(studentId)) {
+        throw new NotFoundException('Mentee not found in certificate scope');
+      }
+      const wasExcluded = state.excludedIds.has(studentId);
+      if (wasExcluded === dto.excluded) return state.response;
+      if (!dto.excluded && state.response.releaseState !== 'unreleased') {
+        throw conflict('RELEASE_ACTIVE');
+      }
+      await manager
+        .getRepository(Enrollment)
+        .update(
+          { studentId, classId: In(state.classIds) },
+          { documentExcluded: dto.excluded },
+        );
+      if (dto.excluded) {
+        for (const kind of DOCUMENT_KINDS) {
+          const existing = state.byKey.get(key({ studentId, kind }));
+          if (!existing) continue;
+          await state.repository.update(
+            { ...scope, studentId, kind },
+            {
+              draftNumber: null,
+              officialNumber: null,
+              publication: null,
+              draftVersion: existing.draftVersion + 1,
+            },
+          );
+        }
+      }
+      await this.audit(manager, state.actor, 'CERTIFICATE_EXCLUSION', {
+        ...scope,
+        studentId,
+        before: wasExcluded,
+        after: dto.excluded,
+      });
+      return (await this.load(manager, scope, actorId)).response;
+    });
+  }
+
   importCsv(scope: Scope, actorId: string, dto: CertificateImportDto) {
     return this.transaction(async (manager) => {
       const state = await this.load(manager, scope, actorId);
@@ -377,19 +450,57 @@ export class CertificateIssuanceService {
       }
 
       const userRepo = manager.getRepository(User);
+      const enrollmentRepo = manager.getRepository(Enrollment);
       let updatedNimCount = 0;
       let updatedDraftCount = 0;
+      let updatedExclusionCount = 0;
       const existingNims = new Map(
         state.response.rows.map((r) => [r.studentId, r.nim ?? null]),
       );
 
       for (const item of dto.rows) {
+        const wasExcluded = state.excludedIds.has(item.studentId);
+        const nextExcluded =
+          item.excluded !== undefined ? item.excluded : wasExcluded;
+        if (item.excluded !== undefined && item.excluded !== wasExcluded) {
+          await enrollmentRepo.update(
+            { studentId: item.studentId, classId: In(state.classIds) },
+            { documentExcluded: item.excluded },
+          );
+          updatedExclusionCount++;
+        }
         if (item.nim !== undefined) {
           const nextNim = item.nim?.trim() || null;
           if (existingNims.get(item.studentId) !== nextNim) {
             await userRepo.update({ id: item.studentId }, { nim: nextNim });
             updatedNimCount++;
           }
+        }
+        if (nextExcluded) {
+          // Excluded (Non - Aktif) mentees must never retain certificate drafts/numbers/publications.
+          for (const kind of DOCUMENT_KINDS) {
+            const previous = state.byKey.get(
+              key({ studentId: item.studentId, kind }),
+            );
+            if (
+              previous &&
+              (previous.draftNumber !== null ||
+                previous.officialNumber !== null ||
+                previous.publication !== null)
+            ) {
+              await state.repository.update(
+                { ...scope, studentId: item.studentId, kind },
+                {
+                  draftNumber: null,
+                  officialNumber: null,
+                  publication: null,
+                  draftVersion: previous.draftVersion + 1,
+                },
+              );
+              updatedDraftCount++;
+            }
+          }
+          continue;
         }
         for (const kind of DOCUMENT_KINDS) {
           if (item[kind] === undefined) continue;
@@ -406,12 +517,17 @@ export class CertificateIssuanceService {
         }
       }
 
-      if (updatedNimCount > 0 || updatedDraftCount > 0) {
+      if (
+        updatedNimCount > 0 ||
+        updatedDraftCount > 0 ||
+        updatedExclusionCount > 0
+      ) {
         await this.audit(manager, state.actor, 'CERTIFICATE_IMPORT', {
           ...scope,
           rowCount: dto.rows.length,
           updatedNimCount,
           updatedDraftCount,
+          updatedExclusionCount,
         });
       }
       const saved = await this.load(manager, scope, actorId);
@@ -419,6 +535,7 @@ export class CertificateIssuanceService {
         ...saved.response,
         updatedNimCount,
         updatedDraftCount,
+        updatedExclusionCount,
       };
     });
   }
@@ -432,7 +549,9 @@ export class CertificateIssuanceService {
         throw conflict('SYNC_CONFLICT', [...state.conflicts.values()]);
       const changes = state.records.filter(
         (row) =>
-          row.draftNumber !== null && row.draftNumber !== row.officialNumber,
+          !state.excludedIds.has(row.studentId) &&
+          row.draftNumber !== null &&
+          row.draftNumber !== row.officialNumber,
       );
       if (!changes.length) return { ...state.response, updatedCount: 0 };
       if (state.response.releaseState !== 'unreleased')

@@ -28,6 +28,9 @@ export class Enrollment {
   @JoinColumn({ name: 'classId' })
   class: Class;
 
+  @Column({ type: 'boolean', default: false })
+  documentExcluded: boolean;
+
   @CreateDateColumn()
   createdAt: Date;
 }

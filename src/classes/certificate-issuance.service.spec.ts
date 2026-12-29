@@ -48,6 +48,7 @@ describe('CertificateIssuanceService offline transactions', () => {
   let actor: { id: string; email: string; roles: UserRole[] };
   let students: {
     studentId: string;
+    documentExcluded?: boolean;
     student: { name: string; email?: string; nim?: string | null; roles: string[] };
   }[];
   let manager: EntityManager;
@@ -55,7 +56,7 @@ describe('CertificateIssuanceService offline transactions', () => {
   const issuance = { find: jest.fn(), save: jest.fn(), update: jest.fn() };
   const users = { findOneBy: jest.fn(), findOne: jest.fn(), update: jest.fn() };
   const classRepository = { find: jest.fn() };
-  const enrollments = { find: jest.fn() };
+  const enrollments = { find: jest.fn(), update: jest.fn() };
   const audit = { insert: jest.fn() };
 
   beforeEach(() => {
@@ -77,6 +78,7 @@ describe('CertificateIssuanceService offline transactions', () => {
     };
     students = [1, 2].map((id) => ({
       studentId: `student-${id}`,
+      documentExcluded: false,
       student: {
         name: `Fixture ${id}`,
         email: `fixture${id}@example.test`,
@@ -84,6 +86,19 @@ describe('CertificateIssuanceService offline transactions', () => {
         roles: ['student'],
       },
     }));
+    enrollments.update.mockImplementation(
+      (
+        where: { studentId: string },
+        patch: { documentExcluded?: boolean },
+      ) => {
+        for (const s of students) {
+          if (s.studentId === where.studentId && patch.documentExcluded !== undefined) {
+            s.documentExcluded = patch.documentExcluded;
+          }
+        }
+        return Promise.resolve({ affected: 1 });
+      },
+    );
     users.findOneBy.mockImplementation(() => Promise.resolve(actor));
     users.findOne.mockImplementation(({ where }: { where: { id: string } }) => {
       const found = students.find((s) => s.studentId === where.id);
@@ -494,5 +509,63 @@ describe('CertificateIssuanceService offline transactions', () => {
     });
     expect(records.every((row) => row.officialNumber === null)).toBe(true);
     expect(auditRows).toEqual([]);
+  });
+
+  it('excludes Non-Aktif mentees during CSV import, skips their numbers, and keeps scope complete for active mentees', async () => {
+    const imported = await service.importCsv(scope, actor.id, {
+      rows: [
+        {
+          studentId: 'student-1',
+          nim: '20260001',
+          kelulusan: '0880/IL-PM/XII/2026',
+          magang: '391/IL-INTERN/XII/2026',
+          excluded: false,
+        },
+        {
+          studentId: 'student-2',
+          nim: '20260002',
+          kelulusan: '0881/IL-PM/XII/2026',
+          magang: '392/IL-INTERN/XII/2026',
+          excluded: true,
+        },
+      ],
+    });
+    expect(imported.excludedCount).toBe(1);
+    expect(imported.updatedExclusionCount).toBe(1);
+    const excludedRow = imported.rows.find((r) => r.studentId === 'student-2')!;
+    expect(excludedRow.excluded).toBe(true);
+    expect(excludedRow.documents.kelulusan).toMatchObject({
+      draftNumber: null,
+      officialNumber: null,
+      status: 'excluded',
+      readiness: 'EXCLUDED',
+    });
+    expect(imported.nimSummary).toEqual({ filled: 1, blank: 0 });
+    expect(records.some((r) => r.studentId === 'student-2')).toBe(false);
+
+    const synced = await sync();
+    expect(synced.updatedCount).toBe(2);
+    expect(synced.complete).toBe(true);
+  });
+
+  it('allows excluding a mentee immediately even while released and clears their publication', async () => {
+    records = [
+      {
+        ...saved('student-1', 'kelulusan', '0880/IL-PM/XII/2026'),
+        officialNumber: '0880/IL-PM/XII/2026',
+        publication: { releasedAt: '2026-12-29T00:00:00.000Z', payload: {} as any },
+      },
+    ];
+    classes[0].isCertificateReleased = true;
+    const after = await service.setExclusion(scope, actor.id, 'student-1', {
+      excluded: true,
+    });
+    expect(after.excludedCount).toBe(1);
+    expect(records[0].officialNumber).toBeNull();
+    expect(records[0].publication).toBeNull();
+    // Re-including while released is rejected until withdrawn
+    await expect(
+      service.setExclusion(scope, actor.id, 'student-1', { excluded: false }),
+    ).rejects.toMatchObject({ response: { code: 'RELEASE_ACTIVE' } });
   });
 });
